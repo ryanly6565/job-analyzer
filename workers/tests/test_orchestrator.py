@@ -12,6 +12,12 @@ LEVER_URL = "https://jobs.lever.co/example/be8c4d4c-98f0-420c-a9aa-cfac05f4e8b7"
 ASHBY_URL = "https://jobs.ashbyhq.com/example/197ab2bf-2079-4487-aacb-9ebca2848318"
 UNSUPPORTED_URL = "https://example.com/jobs/12345"
 
+from threading import Barrier, Event, Lock
+from time import sleep
+from dataclasses import replace
+
+import pytest
+
 
 @pytest.fixture(autouse=True)
 # Fixture for stopping HTTP requests from happening, and failing on an unintended execution.
@@ -352,3 +358,219 @@ def test_collect_all_unexpected_exception(orchestrator, greenhouse_collector):
             GREENHOUSE_URL,
             LEVER_URL
         ])
+
+
+
+# concurrency tests
+@pytest.fixture
+# Fixture for job postings used in concurrent collection.
+def concurrent_postings():
+    return [
+        JobPosting(
+            str(i),
+            "greenhouse",
+            f"Software Developer {i}",
+            "Example Company",
+            "Toronto, Ontario",
+            "Experience with Python",
+            f"https://boards.greenhouse.io/example/jobs/{i}",
+            None,
+            None
+        )
+        for i in range(1, 7)
+    ]
+
+
+@pytest.mark.parametrize("max_workers", [
+    0,
+    -1,
+    -10,
+    1.5,
+    "5",
+    True,
+    False,
+    None
+])
+# Test that the orchestrator rejects invalid worker counts.
+def test_invalid_max_workers(max_workers):
+    with pytest.raises(ValueError):
+        CollectionOrchestrator([], max_workers=max_workers)
+
+
+@pytest.mark.parametrize("max_workers", [1, 2, 5, 10])
+# Test that the orchestrator accepts valid worker counts.
+def test_valid_max_workers(max_workers):
+    orchestrator = CollectionOrchestrator([], max_workers=max_workers)
+
+    assert orchestrator.max_workers == max_workers
+
+
+# Test that the default worker count is correct.
+def test_default_max_workers():
+    orchestrator = CollectionOrchestrator([])
+
+    assert orchestrator.max_workers == 5
+
+
+# Test that collection tasks can execute concurrently.
+def test_collect_all_concurrently(concurrent_postings):
+    postings = concurrent_postings[:2]
+    barrier = Barrier(2)
+
+    def mock_collect(url):
+        barrier.wait(timeout=5)
+
+        return next(posting for posting in postings if posting.url == url)
+
+    collector = Mock(spec=JobCollector)
+    collector.supports.return_value = True
+    collector.collect.side_effect = mock_collect
+
+    orchestrator = CollectionOrchestrator(
+        [collector],
+        max_workers=2
+    )
+
+    result = orchestrator.collect_all([
+        posting.url for posting in postings
+    ])
+
+    assert result.postings == postings
+    assert result.failures == []
+
+
+# Test that the number of concurrent tasks does not exceed the worker limit.
+def test_collect_all_worker_limit(concurrent_postings):
+    lock = Lock()
+    active_workers = 0
+    peak_workers = 0
+
+    def mock_collect(url):
+        nonlocal active_workers, peak_workers
+
+        with lock:
+            active_workers += 1
+            peak_workers = max(peak_workers, active_workers)
+
+        try:
+            sleep(0.05)
+
+            return next(
+                posting for posting in concurrent_postings
+                if posting.url == url
+            )
+        finally:
+            with lock:
+                active_workers -= 1
+
+    collector = Mock(spec=JobCollector)
+    collector.supports.return_value = True
+    collector.collect.side_effect = mock_collect
+
+    orchestrator = CollectionOrchestrator(
+        [collector],
+        max_workers=2
+    )
+
+    result = orchestrator.collect_all([
+        posting.url for posting in concurrent_postings
+    ])
+
+    assert peak_workers <= 2
+    assert active_workers == 0
+    assert result.postings == concurrent_postings
+    assert result.failures == []
+
+
+# Test that collection preserves the original ordering when tasks finish out of order.
+def test_collect_all_preserves_order(concurrent_postings):
+    first, second = concurrent_postings[:2]
+    second_completed = Event()
+    completion_order = []
+
+    def mock_collect(url):
+        if url == first.url:
+            assert second_completed.wait(timeout=5)
+
+            completion_order.append(first.url)
+            return first
+
+        completion_order.append(second.url)
+        second_completed.set()
+
+        return second
+
+    collector = Mock(spec=JobCollector)
+    collector.supports.return_value = True
+    collector.collect.side_effect = mock_collect
+
+    orchestrator = CollectionOrchestrator(
+        [collector],
+        max_workers=2
+    )
+
+    result = orchestrator.collect_all([
+        first.url,
+        second.url
+    ])
+
+    assert completion_order == [second.url, first.url]
+    assert result.postings == [first, second]
+    assert result.failures == []
+
+
+# Test that concurrent collection works with a single worker.
+def test_collect_all_single_worker(concurrent_postings):
+    def mock_collect(url):
+        return next(
+            posting for posting in concurrent_postings
+            if posting.url == url
+        )
+
+    collector = Mock(spec=JobCollector)
+    collector.supports.return_value = True
+    collector.collect.side_effect = mock_collect
+
+    orchestrator = CollectionOrchestrator(
+        [collector],
+        max_workers=1
+    )
+
+    result = orchestrator.collect_all([
+        posting.url for posting in concurrent_postings
+    ])
+
+    assert result.postings == concurrent_postings
+    assert result.failures == []
+
+
+# Test that concurrent collection still removes duplicate postings.
+def test_collect_all_deduplication(concurrent_postings):
+    first, second = concurrent_postings[:2]
+
+    duplicate = replace(
+        first,
+        url=first.url + "?source=Indeed"
+    )
+
+    postings = [first, second, duplicate]
+
+    def mock_collect(url):
+        return next(posting for posting in postings if posting.url == url)
+
+    collector = Mock(spec=JobCollector)
+    collector.supports.return_value = True
+    collector.collect.side_effect = mock_collect
+
+    orchestrator = CollectionOrchestrator(
+        [collector],
+        max_workers=2
+    )
+
+    result = orchestrator.collect_all([
+        posting.url for posting in postings
+    ])
+
+    assert result.postings == [first, second]
+    assert result.failures == []
+    assert collector.collect.call_count == 3

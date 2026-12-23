@@ -1,12 +1,17 @@
 import httpx
 from collection.base import JobCollector
+from collection.deduplication import deduplicate_postings
 from models.job_posting import JobPosting
 from models.collection_result import CollectionFailure, CollectionResult
+from concurrent.futures import ThreadPoolExecutor
 
 class CollectionOrchestrator:
     """ Orchestrator for choosing which collector to use given a domain."""
-    def __init__(self, collectors: list[JobCollector]):
+    def __init__(self, collectors: list[JobCollector], max_workers: int = 5):
+        if type(max_workers) is not int  or max_workers < 1:
+            raise ValueError("max_workers must be a positive integer.")
         self.collectors = collectors
+        self.max_workers = max_workers
 
     def find_collector(self, url: str) -> JobCollector | None:
         """ Returns the correct collector if one exists.
@@ -50,13 +55,24 @@ class CollectionOrchestrator:
             A collections of successful and failed job postings.
         """
         postings = []
-        failures = []
+        failures = []  
+        futures = []
 
-        for url in urls:
-            try:
-                postings.append(self.collect(url))
+        with ThreadPoolExecutor(max_workers=self.max_workers) as executor:
 
-            except (ValueError, httpx.HTTPStatusError, httpx.RequestError, KeyError) as e:
-                failures.append(CollectionFailure(url, str(e)))
-                
-        return CollectionResult(postings, failures)
+            for url in urls:
+                try:
+                    future = executor.submit(self.collect, url)
+                    futures.append((url, future))
+
+                except (ValueError, httpx.HTTPStatusError, httpx.RequestError, KeyError) as e:
+                    failures.append(CollectionFailure(url, str(e)))
+
+            for url, future in futures:
+                try:
+                    postings.append(future.result())
+
+                except (ValueError, httpx.HTTPStatusError, httpx.RequestError, KeyError) as e:
+                    failures.append(CollectionFailure(url, str(e)))
+                    
+            return CollectionResult(deduplicate_postings(postings), failures)
